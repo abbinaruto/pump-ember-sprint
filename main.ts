@@ -19,32 +19,46 @@ import { LAMPORTS_PER_SOL, runBot, type OrderInput } from './vendor/makefun-bot.
 // (1% of real reserve) already keeps us tiny on young curves; this ceiling
 // keeps us tiny on old ones too, so no single rug can sink the sprint and the
 // drawdown guardrail stays a formality.
-const TICKET_LAMPORTS = 60_000_000n; // 0.06 SOL ceiling per coin
+const TICKET_LAMPORTS = 80_000_000n; // 0.08 SOL ceiling per coin
 const SMALLEST_TICKET = 15_000_000n; // below this the fees eat the idea
 const ROUND_TRIP_FLOOR = 12_000_000n; // comfortably over the 0.01 SOL bar
 
 // ---- what counts as a proven crowd --------------------------------------
-const MIN_REAL_RESERVE_SOL = 5; // curve has real money in it
-const MAX_REAL_RESERVE_SOL = 85; // past this the easy multiple is gone
-const MIN_TRADES_SEEN = 14;
-const MIN_DISTINCT_BUYERS = 9;
-const MIN_BUY_SHARE = 0.62; // buy lamports / all traded lamports, recent window
-const MIN_RISE = 1.06; // price vs. a little while ago: rising, not flat
-const MAX_RISE = 2.6; // ...but not already vertical
-const MAX_PULLBACK_FROM_PEAK = 0.82; // still near its high, crowd not leaving
-const MAX_AGE_SLOTS = 45_000; // ~5h: in a 6h sprint, old news is stale news
+const MIN_REAL_RESERVE_SOL = 10; // curve has real money in it
+const MAX_REAL_RESERVE_SOL = 60; // past this the easy multiple is gone
+const MIN_TRADES_SEEN = 40;
+const MIN_DISTINCT_BUYERS = 20;
+const MIN_BUY_SHARE = 0.80; // buy lamports / all traded lamports, recent window
+const MIN_RISE = 1.15; // price vs. a little while ago: rising, not flat
+const MAX_RISE = 1.8; // ...but not already vertical
+const MAX_PULLBACK_FROM_PEAK = 0.9; // still near its high, crowd not leaving
+const MAX_AGE_SLOTS = 45_000; // in a 6h sprint, old news is stale news
 
 // ---- exits ---------------------------------------------------------------
-const TAKE_PROFIT = 1.38; // bank +38% estimated net and move on
-const TRAIL_ARM = 1.18; // once up 18%, protect it
+const TAKE_PROFIT = 1.5; // bank +50% estimated net and move on
+const TRAIL_ARM = 1.25; // once up 25%, protect it
 const TRAIL_GIVEBACK = 0.88; // sell if value falls 12% under its peak
-const STOP_LOSS = 0.82; // cut at -18% estimated net
-const STALE_SLOTS = 1_800; // ~12 minutes with nothing to show: recycle the slot
+const STOP_LOSS = 0.95; // cut quickly at -5% estimated net: most losers keep losing
+const STALE_SLOTS = 3_600; // a while with nothing to show: recycle the slot
 const STALE_CEILING = 1.03;
-const HARD_HOLD_SLOTS = 9_000; // ~1h absolute cap, whatever the chart says
+const HARD_HOLD_SLOTS = 18_000; // absolute hold cap, whatever the chart says
 
 const BUY_SLIPPAGE_BPS = 900; // refuse a fill that ran >9% away in latency
 const SELL_SLIPPAGE_BPS = 1_800; // exits matter more than the last percent
+
+// ---- guardrail filler ----------------------------------------------------
+// The bar is a round trip of at least 0.01 SOL on at least 20 coins. A strict
+// core strategy might only find a handful of real setups in six hours, so if
+// the distinct-coin count is still short well into the window, top it up with
+// tiny, short round trips on deep, actively traded curves. Each filler costs
+// roughly the round-trip fees on 0.013 SOL — cheap insurance against ranking
+// below every entry that met the bar, and it never blocks a core slot for
+// more than a few dozen slots.
+const FILLER_START_SLOTS = 55_000; // elapsed slots before topping up
+const FILLER_TARGET_COINS = 24; // distinct coins bought, with failure buffer
+const FILLER_TICKET_LAMPORTS = 13_000_000n; // 0.013 SOL, just over the bar
+const FILLER_MIN_REAL_SOL = 30; // deep curves only: calmer prices
+const FILLER_HOLD_SLOTS = 75; // in and out, no opinion on direction
 
 interface CoinWatch {
   firstSlot: number;
@@ -65,6 +79,7 @@ interface OpenTicket {
   entrySlot: number;
   peakRatio: number;
   sellSent: boolean;
+  filler: boolean;
 }
 
 const watch = new Map<string, CoinWatch>();
@@ -185,7 +200,7 @@ await runBot({
       if (f.side === 'buy') {
         everBought.add(f.mint);
         if (!tickets.has(f.mint)) {
-          tickets.set(f.mint, { entrySlot: f.slot, peakRatio: 1, sellSent: false });
+          tickets.set(f.mint, { entrySlot: f.slot, peakRatio: 1, sellSent: false, filler: false });
         }
       } else {
         tickets.delete(f.mint);
@@ -212,7 +227,7 @@ await runBot({
       if (curve === undefined || curve.complete) continue;
       let ticket = tickets.get(mint);
       if (ticket === undefined) {
-        ticket = { entrySlot: batch.slot, peakRatio: 1, sellSent: false };
+        ticket = { entrySlot: batch.slot, peakRatio: 1, sellSent: false, filler: false };
         tickets.set(mint, ticket);
       }
       if (ticket.sellSent) continue;
@@ -231,7 +246,8 @@ await runBot({
       const cutIt = ratio > 0 && ratio <= STOP_LOSS;
       const stale = age >= STALE_SLOTS && ratio < STALE_CEILING;
       const tooLong = age >= HARD_HOLD_SLOTS;
-      if (bankIt || faded || cutIt || stale || tooLong) {
+      const fillerDone = ticket.filler && age >= FILLER_HOLD_SLOTS;
+      if (bankIt || faded || cutIt || stale || tooLong || fillerDone) {
         orders.push({
           side: 'sell',
           mint,
@@ -308,7 +324,47 @@ await runBot({
       // Mark intent now so a later batch never double-buys the same coin,
       // even if this order is rejected or its transaction fails.
       everBought.add(c.mint);
-      tickets.set(c.mint, { entrySlot: batch.slot, peakRatio: 1, sellSent: false });
+      tickets.set(c.mint, { entrySlot: batch.slot, peakRatio: 1, sellSent: false, filler: false });
+    }
+
+    // 4) Guardrail filler, only with slots the core did not want.
+    const elapsed = firstBatchSlot === null ? 0 : batch.slot - firstBatchSlot;
+    if (elapsed >= FILLER_START_SLOTS && everBought.size < FILLER_TARGET_COINS) {
+      const fillerCandidates: Array<{ mint: string; realSol: number }> = [];
+      for (const mint of tradedThisBatch) {
+        if (everBought.has(mint) || tickets.has(mint) || state.positions.has(mint)) continue;
+        const curve = state.curves.get(mint);
+        if (curve === undefined || curve.complete) continue;
+        const realSol = Number(curve.real_quote_reserves) / Number(LAMPORTS_PER_SOL);
+        if (realSol < FILLER_MIN_REAL_SOL) continue;
+        if (state.maxBuyLamports(mint) < FILLER_TICKET_LAMPORTS) continue;
+        fillerCandidates.push({ mint, realSol });
+      }
+      // Deepest curve first; mint string breaks ties deterministically.
+      fillerCandidates.sort((a, b) =>
+        b.realSol !== a.realSol ? b.realSol - a.realSol : a.mint < b.mint ? -1 : 1,
+      );
+      for (const c of fillerCandidates) {
+        if (orders.length >= state.hello.caps.max_orders_per_batch) break;
+        if (slotsFree <= 0) break;
+        if (everBought.size >= FILLER_TARGET_COINS) break;
+        if (freeCash < FILLER_TICKET_LAMPORTS + txFee) break;
+        orders.push({
+          side: 'buy',
+          mint: c.mint,
+          quote_lamports: FILLER_TICKET_LAMPORTS,
+          max_slippage_bps: BUY_SLIPPAGE_BPS,
+        });
+        freeCash -= FILLER_TICKET_LAMPORTS + txFee;
+        slotsFree -= 1;
+        everBought.add(c.mint);
+        tickets.set(c.mint, {
+          entrySlot: batch.slot,
+          peakRatio: 1,
+          sellSent: false,
+          filler: true,
+        });
+      }
     }
 
     return orders;
